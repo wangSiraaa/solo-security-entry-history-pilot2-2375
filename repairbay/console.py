@@ -27,7 +27,7 @@ written into the handover chain.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -235,7 +235,9 @@ class MaintenanceConsole:
             reasons.append("permit contradicted by later gate data")
         if not (checks.get("station_not_held_by_other", True)
                 or checks.get("station_held_by_this_station", True)):
-            if holder is not None and holder != self.station_id:
+            if action == ControlAction.LOCK and holder == self.station_id:
+                reasons.append("row is already held by this work station")
+            elif holder is not None and holder != self.station_id:
                 reasons.append(
                     f"row is held by another work station {holder!r} (mutual exclusion)")
             else:

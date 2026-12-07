@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .clock import Clock
-from .console import LockRegistry, LockState, MaintenanceConsole, SimulatedControlEntry
+from .console import LockRegistry, MaintenanceConsole, SimulatedControlEntry
 from .gate import CertificationError, GateDesk
 from .gateevents import GateEventLog
 from .handover import verify_chain
@@ -136,8 +136,15 @@ def run(path: str = "dedicated") -> StoryResult:
         return permit_for(first, last, scheduled=scheduled)
 
     # ---- 4. legal empty-row work: physical lock + full simulated test -- #
-    physical_lock = m1.lock_row(8, proof, action_permit(8, 10))
-    test_run = sim.run_full_empty_row_test(9, proof, action_permit(8, 10))
+    used_permits: list = []
+
+    def take(first: int, last: int):
+        p = action_permit(first, last)
+        used_permits.append(p)
+        return p
+
+    physical_lock = m1.lock_row(8, proof, take(8, 10))
+    test_run = sim.run_full_empty_row_test(9, proof, take(8, 10))
     steps["happy_path"] = {
         "physical_lock_accepted": physical_lock.accepted,
         "row8_state": m1.state_of(8).value,
@@ -145,6 +152,7 @@ def run(path: str = "dedicated") -> StoryResult:
         "simulated_all_accepted": all(d.accepted for d in test_run),
         "row9_final_state": m1.state_of(9).value,
         "reports_visible_on_decisions": test_run[0].observation_reports_seen,
+        "distinct_permits_used": len({p.permit_id for p in used_permits}),
     }
 
     # ---- 5. refusals at the simulated control entry -------------------- #
@@ -300,3 +308,13 @@ def run(path: str = "dedicated") -> StoryResult:
             )
     steps["late_data"]["post_late_sub_run_permits"] = sub_run_permits
     return res
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import json
+    import sys
+
+    mode = sys.argv[1] if len(sys.argv) > 1 else "dedicated"
+    result = run(mode)
+    print(json.dumps({"path": result.path, "steps": result.steps},
+                     indent=2, default=str))

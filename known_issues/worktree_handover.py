@@ -58,7 +58,10 @@ def _cleanup() -> None:
 
 
 def check() -> None:
+    base_ref = _git("rev-parse", "HEAD")
+    base_branch = _git("branch", "--show-current")
     _cleanup()
+    _git("checkout", base_ref)  # detach from any leftover handover branch
 
     # ---- predecessor side ---------------------------------------------- #
     clock = Clock(datetime(2026, 12, 7, 9, 0, 0))
@@ -89,11 +92,13 @@ def check() -> None:
     # ---- commit onto a branch and check it out as its own worktree ----- #
     start_point = _git("rev-parse", "HEAD")
     _git("checkout", "-b", BRANCH)
-    _git("add", EXPORT)
+    _git("add", "-f", EXPORT)
     _git("commit", "-m", "Export signed repair-bay handover bundle")
+    # Detach the main working tree so the branch can be checked out by the
+    # dedicated handover worktree (one branch cannot be checked out twice).
+    _git("checkout", "--detach", BRANCH)
     _git("worktree", "add", str(WORKTREE), BRANCH)
     print(f"Worktree checked out from {start_point[:10]} at {WORKTREE}", flush=True)
-
     # ---- successor side: verify before trusting ------------------------ #
     received = json.loads((WORKTREE / EXPORT).read_text())
     from festival import crypto
@@ -131,6 +136,8 @@ def check() -> None:
     print(f"Tamper detection works: {reason}.", flush=True)
 
     _cleanup()
+    if base_branch:
+        _git("checkout", base_branch)
     print("Control: worktree handover round-trip succeeded.", flush=True)
 
 

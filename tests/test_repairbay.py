@@ -12,21 +12,19 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from festival import crypto
-from repairbay.clock import Clock
 from repairbay.console import (
-    ControlAction,
     LockRegistry,
     LockState,
     MaintenanceConsole,
     SimulatedControlEntry,
     UnauthorisedControl,
 )
+from repairbay.clock import Clock
 from repairbay.gate import CertificationError, EmptyRangeProof, GateDesk
-from repairbay.gateevents import GateEventLog, Seating
+from repairbay.gateevents import GateEventLog
 from repairbay.handover import HandoverChain, load_chain, verify_chain
 from repairbay.observation import ObservationChannel, ObservedState
-from repairbay.story import PATHS, ROW_COUNT, run
+from repairbay.story import PATHS, run
 from repairbay.terminal import ReplacementTerminal
 
 SESSION = "matinee-2026-12-07"
@@ -442,11 +440,16 @@ class StoryTest(unittest.TestCase):
         self.assertIsNone(s["evidence"]["standing_permit_id"])
         self.assertIn("jit_without_permit", s["refusals"])
         self.assertFalse(s["refusals"]["jit_without_permit"]["accepted"])
+        # Two applications (physical lock + simulated sequence) mean two
+        # distinct, freshly cut segment approvals.
+        self.assertGreaterEqual(s["happy_path"]["distinct_permits_used"], 2)
 
     def test_dedicated_path_holds_a_standing_permit(self):
         s = run("dedicated").steps
         self.assertIsNotNone(s["evidence"]["standing_permit_id"])
         self.assertNotIn("jit_without_permit", s["refusals"])
+        # The standing permit is reused, never re-approved per action.
+        self.assertEqual(s["happy_path"]["distinct_permits_used"], 1)
 
 
 if __name__ == "__main__":

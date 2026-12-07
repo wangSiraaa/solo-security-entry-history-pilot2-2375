@@ -29,9 +29,9 @@ from dataclasses import dataclass
 
 from festival import crypto
 from .clock import Clock
-from .console import LockRegistry, MaintenanceConsole, SeatLock
+from .console import LockRegistry, MaintenanceConsole
 from .gate import GateDesk
-from .handover import HandoverChain, load_chain, verify_chain
+from .handover import load_chain, verify_chain
 from .observation import ObservationChannel
 
 

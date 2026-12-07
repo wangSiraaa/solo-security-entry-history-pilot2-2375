@@ -95,3 +95,89 @@ claims rest on the *structure* of what is signed (the rotating nullifier, the
 programme-scoped key, the answer-only assertion), which is what the tests check;
 a production system would add constant-time primitives and a vetted proof system
 if it needed to hide the age itself rather than only the birth date.
+
+---
+
+# Repair bay — which folding-chair rows may be locked for self-test?
+
+A second, self-contained exercise lives in `repairbay/` (same pure-stdlib,
+same Schnorr primitives):
+
+```bash
+python3 -m repairbay.story dedicated     # or: just_in_time
+python3 -m unittest discover -s tests -v
+python3 known_issues/worktree_handover.py
+```
+
+## The answer, in one line
+
+A maintenance seat may lock **only the rows the gate desk currently certifies
+as a continuous empty run — backed by a signed, time-bounded empty-range proof
+and a row/console-scoped maintenance permit — and only through the simulated
+control entry for the load self-test**. Rows with a legal entry whose
+departure is not yet confirmed are never certifiable, regardless of what an
+inspector display says.
+
+## Components and how the brief maps onto them
+
+| Brief term | Code | Role |
+|---|---|---|
+| 门台 / 真实到离场 | `gateevents.py`, `gate.py` | Signed entry/departure ledger; issues empty-range proofs and short permits |
+| 占座观测入口 | `observation.py` | Ingests readings, signs observation reports; exposes **no** control method |
+| 维修席 / 检修端 | `console.py` (`MaintenanceConsole`) | Seat-lock state machine, one decision function for every action |
+| 模拟控制入口 | `console.py` (`SimulatedControlEntry`) | Only place `self-test` can run; re-checks all evidence at action time |
+| 本场记载 / 接班 | `handover.py`, `terminal.py` | Hash-chained signed log; successor verifies before trusting |
+| 起点工作树 | `known_issues/worktree_handover.py` | The handover bundle is committed and read via a real `git worktree` |
+
+## Rules enforced (each has a test)
+
+1. **Conservative certification.** A row with an accepted entry but no
+   confirmed departure is reported as *unconfirmable*, distinct from a row
+   with no legal record; any range spanning it is refused.
+2. **Evidence and authorisation are separate.** The empty-range proof says the
+   row is empty *now and until `expires_at`*; the maintenance permit says
+   *this console* may act on *these rows* in *this session*. Both signatures,
+   windows, bindings and row coverage are re-checked for every action.
+3. **Observations cannot actuate.** The observation channel has no
+   lock/reopen/test API at all; an identical field reading arriving there
+   cannot turn a refused (expired/tainted) request into an accepted one. The
+   decision record only notes how many reports were visible.
+4. **One decision function.** Physical console and simulated entry call the
+   same `evaluate()`, so unauthorised, expired, tainted, unpowered or
+   non-independent requests fail identically on both sides. The physical side
+   additionally refuses to start any load self-test.
+5. **Station mutual exclusion and real power.** A venue-wide `LockRegistry`
+   makes a row locked by workstation `bay-7` visible to every other console;
+   power loss or withdrawal of independent-operation right blocks all actions
+   but never releases a held lock.
+6. **Handover.** The replacement terminal verifies the predecessor's hash
+   chain (dropped, reordered, edited or unknown-key records all fail), then
+   replays the locks under the same workstation identity while carrying its
+   own hardware label.
+7. **Late data taints, never rewrites.** A delayed entry marks intersecting
+   proofs/permits tainted and splits the certifiable runs (e.g. `8-11` becomes
+   `6-8` and `10-11`); tainted credentials cannot be renewed or reused. A
+   safety interval locked *before* the late event stays locked — losing
+   evidence or control is never a reason to release it.
+
+## The two authorisation paths (pick one; both are implemented)
+
+* **Path A `dedicated` (recommended).** A short permit is issued up front for a
+  verified continuous empty run and reused within its validity window.
+* **Path B `just_in_time`.** No standing permit; each action application gets
+  a segment approved against the live admission state. Applying without a
+  freshly cut permit is refused.
+
+## Layout
+
+```
+repairbay/
+  clock.py        injectable monotone clock (deterministic expiry tests)
+  gateevents.py   signed entry/departure ledger, occupancy and empty runs
+  gate.py         empty-range proofs, maintenance permits, taint on late data
+  observation.py  read-only observation ingress (no control surface)
+  console.py      LockRegistry, seat-lock state machine, simulated entry
+  handover.py     hash-chained signed log, chain verification/rehydration
+  terminal.py     replacement terminal, evidence-only/control-only injections
+  story.py        full narrative for both authorisation paths
+```
