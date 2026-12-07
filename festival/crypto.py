@@ -187,6 +187,12 @@ DOMAIN = {
     "stub_binding": "festival/stub-binding/v1",
     "ticket_bundle": "festival/ticket-bundle/v1",
     "stub": "festival/admission-stub/v1",
+    # Repair-bay exercise: signed evidence and handover material.
+    "gate_event": "repairbay/gate-event/v1",
+    "empty_range_proof": "repairbay/empty-range-proof/v1",
+    "maintenance_permit": "repairbay/maintenance-permit/v1",
+    "observation_report": "repairbay/observation-report/v1",
+    "handover_record": "repairbay/handover-record/v1",
 }
 
 

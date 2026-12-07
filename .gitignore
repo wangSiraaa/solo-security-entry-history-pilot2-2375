@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.handover-worktree/
+repairbay/handover_export.json
