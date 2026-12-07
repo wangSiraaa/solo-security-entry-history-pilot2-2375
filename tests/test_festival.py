@@ -337,6 +337,73 @@ class NonTransferabilityTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Usher handover: a relief terminal inherits the real redemption records
+# --------------------------------------------------------------------------- #
+class DoorHandoverTest(unittest.TestCase):
+    def _one_sale(self):
+        program = default_program()
+        service = LocalProofService()
+        desk = TicketDesk("d", program, {"assertion": service.public})
+        issuer = LocalCredentialIssuer()
+        w = Wallet(issuer.mint(date(1990, 1, 1)), "assertion")
+        s = program.screening(0)
+        w.prefetch_assertion(service, program.program_id, s.date, s.age_tier)
+        proofs = {0: w.eligibility_for(program, 0, service=service)}
+        sale = desk.sell(proofs)
+        ticket = IssuedTicket(sale, w.binding_key(program.program_id), proofs)
+        view = TicketView(program.program_id, program.fingerprint(), 0,
+                          s.date, s.age_tier)
+        return program, service, desk, sale, ticket, view
+
+    def test_relief_terminal_keeps_the_accepted_entry_in_its_history(self):
+        program, service, desk, sale, ticket, view = self._one_sale()
+        trust = {"assertion": service.public}
+        first = DoorTerminal("gate-morning", view, desk.public, trust)
+        nonce = "handover-entry"
+        entry = first.admit(ticket.present(0, nonce), nonce)
+        self.assertTrue(entry["accepted"])
+
+        relief = DoorTerminal("gate-relief", view, desk.public, trust)
+        relief.seed_history(first.history())
+
+        # The real accepted entry must survive the handover, not just the seat.
+        entries = [(r["ticket_id"], r["index"], r["seat"], r["kind"], r["accepted"])
+                   for r in relief.history()]
+        self.assertIn((sale.ticket_id, 0, entry["seat"], "entry", True), entries)
+        self.assertEqual(relief.admitted_count(), 1)
+        self.assertEqual(relief.inside_count(), 1)
+
+        # And the replay guard still works on the replacement terminal.
+        again = relief.admit(ticket.present(0, "again"), "again")
+        self.assertFalse(again["accepted"])
+        self.assertEqual(relief.admitted_count(), 1)
+
+    def test_handover_including_exit_marks_holder_outside_but_seat_taken(self):
+        program, service, desk, sale, ticket, view = self._one_sale()
+        trust = {"assertion": service.public}
+        first = DoorTerminal("gate-morning", view, desk.public, trust)
+        first.admit(ticket.present(0, "in"), "in")
+        first.depart(ticket.present(0, "out"), "out")
+
+        relief = DoorTerminal("gate-relief", view, desk.public, trust)
+        relief.seed_history(first.history())
+        self.assertEqual(relief.admitted_count(), 1)   # seat permanently taken
+        self.assertEqual(relief.inside_count(), 0)     # but nobody is inside
+        kinds = {(r["kind"], r["accepted"]) for r in relief.history()}
+        self.assertEqual(kinds, {("entry", True), ("exit", True)})
+
+    def test_refused_scans_carry_over_without_allocating_seats(self):
+        program, service, desk, sale, ticket, view = self._one_sale()
+        trust = {"assertion": service.public}
+        first = DoorTerminal("gate-morning", view, desk.public, trust)
+        first.admit({}, "no-stub")  # a refused scan
+        relief = DoorTerminal("gate-relief", view, desk.public, trust)
+        relief.seed_history(first.history())
+        self.assertEqual(relief.admitted_count(), 0)
+        self.assertFalse(relief.history()[0]["accepted"])
+
+
+# --------------------------------------------------------------------------- #
 # Desk reconciliation and signatures
 # --------------------------------------------------------------------------- #
 class DeskTest(unittest.TestCase):

@@ -187,6 +187,8 @@ DOMAIN = {
     "stub_binding": "festival/stub-binding/v1",
     "ticket_bundle": "festival/ticket-bundle/v1",
     "stub": "festival/admission-stub/v1",
+    "continuation_grant": "festival/continuation-grant/v1",
+    "exchange_record": "festival/exchange-record/v1",
 }
 
 

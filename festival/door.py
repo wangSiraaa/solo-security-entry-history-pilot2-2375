@@ -79,13 +79,36 @@ class DoorTerminal:
         self._seat_owner: dict[int, tuple[str, int]] = {}
 
     def seed_history(self, entries: list[dict]) -> None:
-        """Load earlier admission records for this screening (offline copy)."""
+        """Load earlier scan records for this screening (offline handover copy).
+
+        The relief terminal must inherit the *real* log, not just the replay
+        guard and seat numbers: an accepted entry restored here has to show up
+        again in :meth:`history`, otherwise the handover silently drops the
+        redemption record even though the seat looks occupied.
+        """
         for e in entries:
-            if e.get("kind") == "entry" and e.get("accepted") and e.get("ticket_id") is not None:
-                key = (e["ticket_id"], e["index"])
-                self._admitted[key] = e["seat"]
-                self._seat_owner[e["seat"]] = key
-                self._next_seat = max(self._next_seat, e["seat"] + 1)
+            record = ScanRecord(
+                seq=e["seq"],
+                kind=e["kind"],
+                ticket_id=e.get("ticket_id"),
+                index=e.get("index"),
+                accepted=e["accepted"],
+                reason=e["reason"],
+                seat=e.get("seat"),
+                sig=e.get("sig"),
+            )
+            self.log.append(record)
+            self._seq = max(self._seq, record.seq)
+            if record.kind == "entry" and record.accepted and record.ticket_id is not None:
+                key = (record.ticket_id, record.index)
+                self._admitted.setdefault(key, record.seat)
+                self._seat_owner.setdefault(record.seat, key)
+                self._next_seat = max(self._next_seat, record.seat + 1)
+                self._inside.add(key)
+            elif record.kind == "exit" and record.accepted and record.ticket_id is not None:
+                # A restored departure means the holder is no longer inside; the
+                # seat itself stays permanently allocated in ``_admitted``.
+                self._inside.discard((record.ticket_id, record.index))
 
     # -- core verification ---------------------------------------------- #
     def _verify_stub(self, presentation: dict, nonce: str) -> tuple[bool, str, Stub | None]:

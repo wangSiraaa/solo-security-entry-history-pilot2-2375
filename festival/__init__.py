@@ -12,6 +12,9 @@ A complete, dependency-free reference for the exercise:
 * :mod:`festival.door` -- offline, replay-safe door terminal.
 * :mod:`festival.paths` -- path choice and per-show feasibility.
 * :mod:`festival.audit` -- what each party retained, and linkage analysis.
+* :mod:`festival.learning` -- one-time voucher exchange, session-bound
+  continuation grants, revocation and the offline student entrance.
+* :mod:`festival.learning_story` -- the offline-classroom continuation narrative.
 """
 
 from .calendar import TODAY, Program, Screening, age_on, days
@@ -22,6 +25,15 @@ from .wallet import Wallet, NotEligible, EligibilityUnavailable
 from .tickets import TicketDesk, MixedHolderError, DeskRejection, IssuedTicket
 from .door import DoorTerminal, TicketView
 from .paths import PATH_A, PATH_B, plan_program
+from .learning import (
+    ContinuationGrant,
+    CourseSession,
+    ExchangeRecord,
+    LearningProgram,
+    StudentEntrance,
+    VoucherAlreadyRedeemed,
+    present_grant,
+)
 
 __all__ = [
     "TODAY", "Program", "Screening", "age_on", "days",
@@ -30,4 +42,6 @@ __all__ = [
     "Wallet", "NotEligible", "EligibilityUnavailable",
     "TicketDesk", "MixedHolderError", "DeskRejection", "IssuedTicket",
     "DoorTerminal", "TicketView", "PATH_A", "PATH_B", "plan_program",
+    "ContinuationGrant", "CourseSession", "ExchangeRecord", "LearningProgram",
+    "StudentEntrance", "VoucherAlreadyRedeemed", "present_grant",
 ]
