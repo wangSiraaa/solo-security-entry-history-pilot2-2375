@@ -25,7 +25,8 @@ exit receipts but never free the seat for reissue.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
+from typing import Callable
 
 from . import crypto
 from .assertion import EligibilityAssertion
@@ -55,18 +56,24 @@ class ScanRecord:
     reason: str
     seat: int | None = None
     sig: dict | None = None
+    at: datetime | None = None  # when the scan happened (handover-aware)
+    terminal_id: str | None = None  # the terminal that produced the scan
 
 
 class DoorTerminal:
     def __init__(self, terminal_id: str, view: TicketView,
                  desk_pub: crypto.PublicKey,
-                 trusted: dict[str, crypto.PublicKey] | None = None):
+                 trusted: dict[str, crypto.PublicKey] | None = None,
+                 clock: Callable[[], datetime] | None = None):
         self.terminal_id = terminal_id
         self.view = view
         self.desk_pub = desk_pub
         # Public keys for whichever eligibility paths this door accepts.  It only
         # ever *verifies*; it cannot mint tokens or assertions.
         self.trusted = dict(trusted or {})
+        # Deterministic clocks are injected by the night-shift scenario so that
+        # entry/exit intervals (not wall-clock run time) drive the recall scope.
+        self._clock = clock or datetime.now
         self.key = crypto.PrivateKey.generate()
         self.public = self.key.public
         self.log: list[ScanRecord] = []
@@ -78,14 +85,50 @@ class DoorTerminal:
         self._inside: set[tuple[str, int]] = set()
         self._seat_owner: dict[int, tuple[str, int]] = {}
 
-    def seed_history(self, entries: list[dict]) -> None:
-        """Load earlier admission records for this screening (offline copy)."""
+    def seed_history(self, entries: list[dict],
+                     source_terminal_id: str | None = None) -> None:
+        """Load earlier admission records for this screening (offline copy).
+
+        The handover copy is exactly what :meth:`history` emitted on the previous
+        terminal.  Restoring only the seat tables (the old behaviour) made the
+        seat count come back while ``history()`` on the replacement stayed
+        empty -- "seat occupied but the original entry cannot be found".  We
+        therefore reconstruct the scan log as well, replay entry/exit state so
+        that an entry accepted at the old gate can still be exited at the relief
+        gate, and continue sequence numbering after the handed-over records.
+        ``source_terminal_id`` labels records that predate the terminal-id field.
+        """
+        restored: list[ScanRecord] = []
         for e in entries:
-            if e.get("kind") == "entry" and e.get("accepted") and e.get("ticket_id") is not None:
-                key = (e["ticket_id"], e["index"])
-                self._admitted[key] = e["seat"]
-                self._seat_owner[e["seat"]] = key
-                self._next_seat = max(self._next_seat, e["seat"] + 1)
+            at_raw = e.get("at")
+            at = datetime.fromisoformat(at_raw) if isinstance(at_raw, str) and at_raw else None
+            restored.append(ScanRecord(
+                seq=int(e.get("seq", 0)),
+                kind=e.get("kind", "entry"),
+                ticket_id=e.get("ticket_id"),
+                index=e.get("index"),
+                accepted=bool(e.get("accepted")),
+                reason=e.get("reason", ""),
+                seat=e.get("seat"),
+                at=at,
+                terminal_id=e.get("terminal_id") or source_terminal_id,
+            ))
+        restored.sort(key=lambda r: r.seq)
+        for r in restored:
+            self.log.append(r)
+            if not (r.accepted and r.ticket_id is not None and r.index is not None):
+                continue
+            key = (r.ticket_id, r.index)
+            if r.kind == "entry":
+                seat = r.seat if r.seat is not None else self._next_seat
+                self._admitted[key] = seat
+                self._seat_owner[seat] = key
+                self._next_seat = max(self._next_seat, seat + 1)
+                self._inside.add(key)  # an exit record below removes it on replay
+            elif r.kind == "exit":
+                self._inside.discard(key)
+        if restored:
+            self._seq = max(self._seq, max(r.seq for r in restored))
 
     # -- core verification ---------------------------------------------- #
     def _verify_stub(self, presentation: dict, nonce: str) -> tuple[bool, str, Stub | None]:
@@ -159,15 +202,16 @@ class DoorTerminal:
     # -- entry / exit --------------------------------------------------- #
     def admit(self, presentation: dict, nonce: str, seat: int | None = None) -> dict:
         self._seq += 1
+        now = self._clock()
         ok, reason, stub = self._verify_stub(presentation, nonce)
         if not ok:
-            self.log.append(ScanRecord(self._seq, "entry", None, None, False, reason))
+            self.log.append(ScanRecord(self._seq, "entry", None, None, False, reason, at=now, terminal_id=self.terminal_id))
             return {"accepted": False, "reason": reason}
 
         key = (stub.ticket_id, stub.index)
         if key in self._admitted:
             self.log.append(ScanRecord(self._seq, "entry", stub.ticket_id, stub.index, False,
-                                       "stub already admitted; no extra seat"))
+                                       "stub already admitted; no extra seat", at=now, terminal_id=self.terminal_id))
             return {
                 "accepted": False,
                 "reason": "stub already admitted; no extra seat",
@@ -180,7 +224,7 @@ class DoorTerminal:
             seat = self._next_seat
         if seat in self._seat_owner:
             self.log.append(ScanRecord(self._seq, "entry", stub.ticket_id, stub.index, False,
-                                       "requested seat already occupied"))
+                                       "requested seat already occupied", at=now, terminal_id=self.terminal_id))
             return {"accepted": False, "reason": "requested seat already occupied", "seat": seat}
 
         self._admitted[key] = seat
@@ -198,22 +242,24 @@ class DoorTerminal:
             "holder_handle": stub.holder_handle,
             "seat": seat,
             "seq": self._seq,
+            "at": now.isoformat(),
         }
         receipt["sig"] = self.key.sign(DOMAIN["entry_receipt"], receipt)
         self.log.append(ScanRecord(self._seq, "entry", stub.ticket_id, stub.index, True,
-                                   "admitted", seat, receipt["sig"]))
+                                   "admitted", seat, receipt["sig"], at=now, terminal_id=self.terminal_id))
         return {"accepted": True, "seat": seat, "receipt": receipt}
 
     def depart(self, presentation: dict, nonce: str) -> dict:
         self._seq += 1
+        now = self._clock()
         ok, reason, stub = self._verify_stub(presentation, nonce)
         if not ok:
-            self.log.append(ScanRecord(self._seq, "exit", None, None, False, reason))
+            self.log.append(ScanRecord(self._seq, "exit", None, None, False, reason, at=now, terminal_id=self.terminal_id))
             return {"accepted": False, "reason": reason}
         key = (stub.ticket_id, stub.index)
         if key not in self._inside:
             self.log.append(ScanRecord(self._seq, "exit", stub.ticket_id, stub.index, False,
-                                       "exit without a matching entry"))
+                                      "exit without a matching entry", at=now, terminal_id=self.terminal_id))
             return {"accepted": False, "reason": "exit without a matching entry"}
         self._inside.discard(key)
         seat = self._admitted[key]  # seat remains permanently allocated
@@ -225,10 +271,11 @@ class DoorTerminal:
             "holder_handle": stub.holder_handle,
             "seat": seat,
             "seq": self._seq,
+            "at": now.isoformat(),
         }
         receipt["sig"] = self.key.sign(DOMAIN["exit_receipt"], receipt)
         self.log.append(ScanRecord(self._seq, "exit", stub.ticket_id, stub.index, True,
-                                   "departed", seat, receipt["sig"]))
+                                   "departed", seat, receipt["sig"], at=now, terminal_id=self.terminal_id))
         return {"accepted": True, "seat": seat, "receipt": receipt}
 
     # -- reconciliation of the screening --------------------------------- #
@@ -242,7 +289,9 @@ class DoorTerminal:
     def history(self) -> list[dict]:
         return [
             {"seq": r.seq, "kind": r.kind, "ticket_id": r.ticket_id, "index": r.index,
-             "accepted": r.accepted, "reason": r.reason, "seat": r.seat}
+             "accepted": r.accepted, "reason": r.reason, "seat": r.seat,
+             "at": r.at.isoformat() if r.at is not None else None,
+             "terminal_id": r.terminal_id}
             for r in self.log
         ]
 

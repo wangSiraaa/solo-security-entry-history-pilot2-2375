@@ -1,0 +1,4 @@
+# Local comparison worktree at the pristine task commit (before the handover fix).
+/.contrast-original/
+__pycache__/
+*.pyc

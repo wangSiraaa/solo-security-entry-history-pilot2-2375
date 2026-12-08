@@ -12,6 +12,8 @@ A complete, dependency-free reference for the exercise:
 * :mod:`festival.door` -- offline, replay-safe door terminal.
 * :mod:`festival.paths` -- path choice and per-show feasibility.
 * :mod:`festival.audit` -- what each party retained, and linkage analysis.
+* :mod:`festival.recall` -- night-shift equipment-recall scope, consent and the
+  simulated notice box (send / retract / deliver / confirm by original number).
 """
 
 from .calendar import TODAY, Program, Screening, age_on, days
@@ -22,6 +24,24 @@ from .wallet import Wallet, NotEligible, EligibilityUnavailable
 from .tickets import TicketDesk, MixedHolderError, DeskRejection, IssuedTicket
 from .door import DoorTerminal, TicketView
 from .paths import PATH_A, PATH_B, plan_program
+from .recall import (
+    TicketRef,
+    Interval,
+    ServiceWindow,
+    Presence,
+    DoorGuard,
+    DoorScopeFact,
+    ServiceSpan,
+    DeviceRecord,
+    EquipmentServiceFact,
+    merge_device_records,
+    Channel,
+    Authorization,
+    ConsentLedger,
+    SimulatedNoticeBox,
+    MaterialsNoticePost,
+    NoticePlan,
+)
 
 __all__ = [
     "TODAY", "Program", "Screening", "age_on", "days",
@@ -30,4 +50,8 @@ __all__ = [
     "Wallet", "NotEligible", "EligibilityUnavailable",
     "TicketDesk", "MixedHolderError", "DeskRejection", "IssuedTicket",
     "DoorTerminal", "TicketView", "PATH_A", "PATH_B", "plan_program",
+    "TicketRef", "Interval", "ServiceWindow", "Presence", "DoorGuard",
+    "DoorScopeFact", "ServiceSpan", "DeviceRecord", "EquipmentServiceFact",
+    "merge_device_records", "Channel", "Authorization", "ConsentLedger",
+    "SimulatedNoticeBox", "MaterialsNoticePost", "NoticePlan",
 ]

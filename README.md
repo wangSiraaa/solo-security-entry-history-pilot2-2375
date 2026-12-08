@@ -84,7 +84,76 @@ festival/
   story.py       the full narrative, parametrised by path
 tests/
   test_festival.py   60 tests, story run under both paths + unit tests
+  test_recall.py     17 tests for the night equipment-recall pipeline
 ```
+
+## Night-shift equipment recall (the door-change exercise)
+
+A second, self-contained exercise lives on top of the same door/ticket stack:
+after the night session's original gate (`gate-night-main`) is replaced by a
+relief gate (`gate-night-relief`), the cinema withdraws a batch of synthetic
+AV teaching aids (`AV-SYNTH-TEACH-0313`, area `HALL-A-INTERACTIVE`) and must
+notify **only the viewers whose own session segment actually overlaps the
+batch's real service window, who opted in to time-matched notices, and who
+still have a usable channel** — sold ticket numbers are never auto-added.
+
+Run the whole worked narrative (fixed deterministic clock, real signed tickets
+and door scans across both gates, the handover, the record merge and the one
+supplementary round):
+
+```bash
+python3 -m festival.night_recall        # prints the Chinese report + asserts
+python3 known_issues/history.py         # the shipped handover example (now fixed)
+```
+
+The defect this starts from is documented in `known_issues/README.md`: the old
+`DoorTerminal.seed_history` restored the seat tables but never reconstructed
+`log`, so the replacement terminal's `history()` was empty ("seat occupied but
+the original entry cannot be found").  It now rebuilds the `ScanRecord` log,
+replays entry/exit state (so an entry at the old gate can be exited at the
+relief gate), continues sequence numbers, and stamps each record with `at` and
+`terminal_id`.  A pristine comparison worktree at the initial commit reproduces
+the failure (`OLD_HISTORY_MISSING`, exit 1) while the fixed tree passes.
+
+The implementation keeps the two posts' facts strictly separated
+(`festival/recall.py`):
+
+* **DoorGuard** consumes only accepted check-in/exit histories and the actual
+  service *time windows*, and emits a signed-by-structure `DoorScopeFact` of
+  original ticket numbers (`ticket_id#index`) with presence/overlap intervals.
+  It never sees consent or contact codes.
+* **MaterialsNoticePost** independently owns the area-tagged device records
+  (`DeviceRecord` → `merge_device_records`, which applies late corrections),
+  the `ConsentLedger` (opt-in + per-channel choice/revocation) and simulated
+  contact codes (`sim:<channel>:<token>`).  It intersects the door scope with
+  authorization and active channels to produce the minimal `NoticePlan`.
+* **SimulatedNoticeBox** really posts signed notices and retractions into an
+  append-only hash chain, records box-signed delivery receipts and immutable
+  audience confirmations, and `audit_ref(label, post_public)` verifies delivery
+  and confirmation against the **original ticket number**.
+
+The narrative chooses **strategy A** (deliver first to the known-relevant,
+explicitly consented set, then narrow on the merged evidence): the first round
+notifies Lin Lan, Zhou Qing, Chen Mo, Wu Kai and Sun Yue on the first device
+record; Lin Lan already replies `已取回设备` (her confirmation is snapshotted
+and proven unchanged after the later round).  When the two shift records merge,
+the late correction excludes an early staff-demo interval: Zhou Qing is removed
+from scope and her original notice is retracted; the late 21:00–22:00 segment
+adds He Jun, who gets the single supplementary notice.  Zheng Hao (sold only,
+never checked in) and Qian Duo (time-matched but no consent) are never
+contacted.  The report also runs the two required controls:
+
+* changing **only** the window moves the set exactly by `{−Zhou Qing, +He Jun}`
+  between the provisional and merged windows (plus other window variants);
+* with the merged window fixed and Wu Kai's channel revoked, the retry round
+  re-evaluates authorization and retries only Chen Mo; Wu Kai is recorded as
+  legally owed but currently unreachable (`still_should_notify=["wu"]`), and an
+  intact-channel control retries both.
+
+The final lawful set for the night is therefore
+`{林岚 T000001, 陈默 T000003, 吴凯 T000004, 孙悦 T000006, 何军 T000007}`;
+all five have a current verified notice (Lin Lan additionally confirmed
+retrieval), Zhou Qing's earlier notice is withdrawn, and nobody else is notified.
 
 ## Note on the cryptography
 
