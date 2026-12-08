@@ -67,6 +67,49 @@ programme, never another counter's history. Instead:
   and door retained for the DOB, the exercise id, the other programme's data, and
   attempts a cross-shop join. All come back clean; the door holds one date only.
 
+## Shift handover and external spot-audit
+
+Closing the loop the exercise opens with — *can an outside reviewer tell that the
+next shift was taken over correctly?* — `festival/audit_review.py` and
+`festival/audit_story.py` add:
+
+* **Handover that keeps history.** `DoorTerminal.seed_history()` now carries
+  over the predecessor's accepted operations *and* their occupied seats, so an
+  accepted entry stays queryable at the relief terminal and the same stub still
+  cannot take a second seat. (`known_issues/history.py` is the regression
+  control for exactly this bug.)
+* **The door's output: a signed, holder-free manifest.** `handover()` lists the
+  legal operations the relief terminal performed (one minimal record per accepted
+  entry/exit), identified by `(ticket_id, index, kind, seq)`. Inherited work
+  stays attributed to the predecessor; the log shows no holder handle, no DOB,
+  and no other screening's data. That is the minimum basis a spot-check needs.
+* **The outside auditor.** `AuditService.audit()` takes the terminal's public
+  key and manifest plus an *approved commission*, verifies the commission
+  signature and its scope (terminal, screening, sample size, allowed kinds),
+  draws an actual sample with a published, re-derivable selection, and issues one
+  signed, independently verifiable **case** per sampled operation. Any verifier
+  holding the auditor's public key can re-check a case end to end
+  (`verify_case`): auditor signature, terminal-signed manifest, the operation's
+  own signed receipt, and that the operation is inside the drawn sample.
+* **甲 / 乙 — fragment vs continuous.** A `fragment` commission accepts the
+  shift's own signed fragment and fixes a *provisional* sample now; a
+  `continuous` commission requires the whole terminal chain before it fixes a
+  *final* sample. The signed completion record states when a verifiable actual
+  record is available and when it becomes final.
+* **No double counting.** A re-showing of the same stub is refused at the door
+  and never enters the accepted manifest, so it can never be sampled as a second
+  different successful event. Back-filled records are classified: the same
+  operation already delivered is a **duplicate** (same event, no new seat); only
+  a genuinely new operation is `new` and needs its own draw.
+* **Two tamper checks.** Editing the admissible part of a delivered case (its
+  manifest) fails verification without the terminal key; re-using the *same*
+  evidence under a commission that claims a different screening scope is refused.
+
+```bash
+python3 -m festival.audit_story           # handover + fragment/continuous audit
+python3 -m known_issues.history          # regression control for the handover fix
+```
+
 ## Layout
 
 ```
@@ -78,9 +121,11 @@ festival/
   assertion.py   PATH B: trusted local proof service, sign-only-the-answer
   wallet.py      DOB custody, path-specific proof acquisition, eligibility per show
   tickets.py     desk sale, single-holder bundles, stubs, reconciliation
-  door.py        offline replay-safe terminal, entry/exit receipts
+  door.py        offline replay-safe terminal, entry/exit receipts, shift handover
   paths.py       the path choice + per-show feasibility planner
   audit.py       "what did each party keep, and can it be joined?"
+  audit_review.py  commission-scoped external spot-audit of a handover
+  audit_story.py   end-to-end shift-handover + spot-audit walkthrough
   story.py       the full narrative, parametrised by path
 tests/
   test_festival.py   60 tests, story run under both paths + unit tests

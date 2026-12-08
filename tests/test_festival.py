@@ -15,6 +15,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from festival import audit, crypto
 from festival.assertion import LocalProofService, verify_assertion
+from festival.audit_review import (
+    AuditCommission,
+    AuditService,
+    measure_late_records,
+    verify_case,
+    verify_completion,
+    verify_sample,
+)
 from festival.calendar import Program, Screening, age_on, days, default_program
 from festival.credential import ExerciseCredential, LocalCredentialIssuer
 from festival.door import DoorTerminal, TicketView
@@ -382,6 +390,158 @@ class AuditTest(unittest.TestCase):
         result = audit.audit_privacy(m, "1990-05-01")
         self.assertTrue(result["contains_holder_dob"])
         self.assertFalse(result["searches_clean"])
+
+
+# --------------------------------------------------------------------------- #
+# Shift handover + external spot-audit
+# --------------------------------------------------------------------------- #
+class HandoverAuditTest(unittest.TestCase):
+    """The relief terminal produces verifiable handover evidence; an outside
+    auditor checks it against an approved commission without any holder secret."""
+
+    def setUp(self):
+        self.day = date(2027, 3, 13)
+        self.program = Program("night-shift", [Screening("Evening", self.day, 12)])
+        self.service = LocalProofService()
+        self.issuer = LocalCredentialIssuer()
+        self.desk = TicketDesk("desk-night", self.program, {"assertion": self.service.public})
+        self.view = TicketView(self.program.program_id, self.program.fingerprint(), 0,
+                               self.day, 12)
+        self.trust = {"assertion": self.service.public}
+        self.day_t = DoorTerminal("gate-day", self.view, self.desk.public, self.trust)
+        self.day_tickets = []
+        for i in range(3):
+            t, pres = self._ticket(date(1990, 1, i + 1), f"day-{i}")
+            self.day_tickets.append(t)
+            self.assertTrue(self.day_t.admit(pres, f"day-{i}")["accepted"])
+        self.assertTrue(self.day_t.depart(
+            self.day_tickets[0].present(0, "day-exit"), "day-exit")["accepted"])
+
+        self.night_t = DoorTerminal("gate-night", self.view, self.desk.public, self.trust)
+        self.night_t.seed_history(self.day_t.history(), source_id=self.day_t.terminal_id)
+        for i in range(3):
+            t, pres = self._ticket(date(1991, 2, 2 + i), f"night-{i}")
+            self.assertTrue(self.night_t.admit(pres, f"night-{i}")["accepted"])
+        self.assertTrue(self.night_t.depart(
+            t.present(0, "night-exit"), "night-exit")["accepted"])
+        self.auditor = AuditService("spot-audit")
+
+    def _ticket(self, dob, nonce):
+        w = Wallet(self.issuer.mint(dob), "assertion")
+        s = self.program.screening(0)
+        w.prefetch_assertion(self.service, self.program.program_id, s.date, s.age_tier)
+        proofs = {0: w.eligibility_for(self.program, 0, service=self.service)}
+        sale = self.desk.sell(proofs)
+        t = IssuedTicket(sale, w.binding_key(self.program.program_id), proofs)
+        return t, t.present(0, nonce)
+
+    def test_relief_keeps_earlier_entries_queryable_and_seats_occupied(self):
+        entries = [(r["ticket_id"], r["index"], r["seat"]) for r in self.night_t.history()
+                   if r["accepted"] and r["kind"] == "entry" and r["origin"] == "inherited"]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(self.night_t.admitted_count(), 6)  # 3 day + 3 night
+        # A stub admitted at the day shift cannot take a second seat at night.
+        self.assertFalse(self.night_t.admit(
+            self.day_tickets[0].present(0, "night-replay"), "night-replay")["accepted"])
+
+    def test_handover_manifest_is_signed_and_holder_free(self):
+        m = self.night_t.handover()
+        self.assertTrue(self.night_t.verify_handover(m))
+        body = {k: v for k, v in m.items() if k != "sig"}
+        self.assertEqual(body["inherited_from"], ["gate-day"])
+        self.assertEqual(body["accepted_count"], len(self.night_t.local_accepted()))
+        self.assertNotIn("holder_handle", json.dumps(m))
+        self.assertNotIn("dob", json.dumps(m).lower())
+
+    def test_fragment_audit_draws_revisable_sample(self):
+        c = AuditCommission("A", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 2, mode="fragment")
+        run = self.auditor.audit(self.night_t, c, c.signed(), seed="s")
+        self.assertEqual(run.sample["status"], "provisional")
+        self.assertEqual(run.sample["drawn"], 2)
+        self.assertTrue(verify_sample(self.auditor.public, run.sample))
+        self.assertTrue(verify_completion(self.auditor.public, run.completion))
+        for case in run.cases:
+            self.assertTrue(verify_case(self.auditor.public, case.signed())["ok"])
+
+    def test_continuous_audit_is_final_over_whole_chain(self):
+        c = AuditCommission("B", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 99, mode="continuous")
+        run = self.auditor.audit(self.night_t, c, c.signed(), seed="s")
+        self.assertEqual(run.sample["status"], "final")
+        self.assertEqual(run.sample["drawn"], len(self.night_t.local_accepted()))
+        self.assertTrue(all(verify_case(self.auditor.public, x.signed())["ok"]
+                            for x in run.cases))
+
+    def test_resending_same_operation_is_duplicate_not_second_event(self):
+        c = AuditCommission("B", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 99, mode="continuous")
+        first = self.auditor.audit(self.night_t, c, c.signed(), seed="s1")
+        again = self.auditor.audit(self.night_t, c, c.signed(), seed="s2")
+        for case in again.cases:
+            self.assertTrue(case.duplicate)
+
+    def test_tampered_admissible_evidence_fails_verification(self):
+        c = AuditCommission("A", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 2, mode="fragment")
+        run = self.auditor.audit(self.night_t, c, c.signed(), seed="s")
+        bad = run.cases[0].signed()
+        bad["evidence"]["manifest"]["operations"][0]["seat"] = 999
+        checks = verify_case(self.auditor.public, bad)
+        self.assertFalse(checks["ok"])
+        self.assertFalse(checks["manifest_signed"])
+
+    def test_scope_change_on_same_evidence_is_refused(self):
+        # Same evidence genuinely covers screening 0; a commission scoped to
+        # screening 1 must be refused rather than silently accepted.
+        c = AuditCommission("C", "gate-night", self.program.program_id, 1,
+                            ("entry", "exit"), 99, mode="continuous")
+        with self.assertRaises(PermissionError):
+            self.auditor.audit(self.night_t, c, c.signed(), seed="s")
+
+    def test_commission_tamper_is_refused(self):
+        c = AuditCommission("D", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 2, mode="fragment")
+        signed = c.signed()
+        signed["max_sample"] = 99  # widen the allowed range after approval
+        with self.assertRaises(PermissionError):
+            self.auditor.audit(self.night_t, c, signed, seed="s")
+
+    def test_late_backfill_counts_duplicate_vs_new(self):
+        c = AuditCommission("B", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 99, mode="continuous")
+        run = self.auditor.audit(self.night_t, c, c.signed(), seed="s")
+        first_op = self.night_t.local_accepted()[0]
+        late = measure_late_records(
+            [{"ticket_id": o["ticket_id"], "index": o["index"],
+              "kind": o["kind"], "seq": o["seq"]} for o in run.sample["operations"]],
+            {"gate-day": [
+                {"ticket_id": first_op.ticket_id, "index": first_op.index,
+                 "kind": first_op.kind, "seq": first_op.seq},
+                {"ticket_id": "desk-night-T000099", "index": 0, "kind": "entry", "seq": 9},
+            ]},
+            self.auditor._delivered, c.commission_id,
+        )
+        self.assertEqual(late["duplicate_count"], 1)
+        self.assertEqual(late["new_count"], 1)
+
+    def test_monitor_log_hides_holder_and_other_screening(self):
+        m = self.night_t.handover()
+        c = AuditCommission("E", "gate-night", self.program.program_id, 0,
+                            ("entry", "exit"), 1, mode="fragment")
+        for case in self.auditor.audit(self.night_t, c, c.signed()).cases:
+            self.assertNotIn("holder_handle", json.dumps(case.evidence["receipt"]))
+        self.assertNotIn("holder_handle", json.dumps(m))
+
+
+# --------------------------------------------------------------------------- #
+# The known issue: history survives handover
+# --------------------------------------------------------------------------- #
+class HandoverHistoryControlTest(unittest.TestCase):
+    def test_known_issue_history_control_passes(self):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from known_issues import history as control
+        control.check()
 
 
 if __name__ == "__main__":

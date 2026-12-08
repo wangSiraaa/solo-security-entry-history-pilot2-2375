@@ -55,6 +55,15 @@ class ScanRecord:
     reason: str
     seat: int | None = None
     sig: dict | None = None
+    # The exact signed body of the operation receipt (without the holder handle:
+    # the monitor log keeps the legal operation but never the person).  Kept so a
+    # handover sample can attach the precise evidence that was signed.
+    receipt_body: dict | None = None
+    # "local" operations happened at this terminal; "inherited" operations were
+    # carried over (and re-verified) from a predecessor at handover time.  Only
+    # local operations are signed by -- and verifiable from -- this terminal's
+    # own key; inherited ones stay attributable to their original terminal.
+    origin: str = "local"
 
 
 class DoorTerminal:
@@ -77,15 +86,57 @@ class DoorTerminal:
         # Currently inside (entered, not yet exited), keyed the same way.
         self._inside: set[tuple[str, int]] = set()
         self._seat_owner: dict[int, tuple[str, int]] = {}
+        # Set by :meth:`seed_history`: the IDs of the terminals whose operations
+        # this terminal carries over, so a handover manifest can say what history
+        # the relief terminal has already confirmed it owns.
+        self.inherited_from: list[str] = []
 
-    def seed_history(self, entries: list[dict]) -> None:
-        """Load earlier admission records for this screening (offline copy)."""
+    def seed_history(self, entries: list[dict], *, source_id: str | None = None) -> None:
+        """Load earlier operations for this screening onto a replacement terminal.
+
+        A relief terminal has to carry over *two* things from its predecessor:
+
+        1. the **state** a returning stub must stay refused against -- every seat
+           ever allocated and every stub ever admitted; and
+        2. the earlier **records** themselves, so an accepted entry stays
+           queryable here instead of silently vanishing with the old terminal.
+
+        Earlier work is loaded from a plain, unsigned record (an offline copy or
+        signed manifest entry); an *already signed* receipt travels separately
+        and is re-verified at audit time against the terminal that issued it.
+        Earlier *local* operations are restored as ``origin="inherited"`` so the
+        manifest never claims this terminal signed them.
+        """
         for e in entries:
-            if e.get("kind") == "entry" and e.get("accepted") and e.get("ticket_id") is not None:
+            seat = e.get("seat")
+            if e.get("accepted") and e.get("kind") == "entry" and e.get("ticket_id") is not None:
                 key = (e["ticket_id"], e["index"])
-                self._admitted[key] = e["seat"]
-                self._seat_owner[e["seat"]] = key
-                self._next_seat = max(self._next_seat, e["seat"] + 1)
+                self._admitted[key] = seat
+                self._seat_owner[seat] = key
+                self._next_seat = max(self._next_seat, seat + 1)
+            if e.get("kind") not in ("entry", "exit"):
+                continue
+            if e.get("accepted") and e.get("ticket_id") is not None:
+                # It was accepted earlier, so it never took a fresh seat now.
+                # Restored work is *always* inherited -- never claim this
+                # terminal signed something a predecessor already did.
+                self._seq += 1
+                self.log.append(ScanRecord(
+                    self._seq, e["kind"], e["ticket_id"], e["index"], True,
+                    e.get("reason", "admitted"), seat, e.get("sig", None),
+                    origin="inherited",
+                ))
+        if source_id:
+            self.inherited_from.append(source_id)
+
+    # -- handover classification ---------------------------------------- #
+    def local_accepted(self) -> list[ScanRecord]:
+        """Accepted operations *this* terminal signed itself (its own evidence)."""
+        return [r for r in self.log if r.accepted and r.origin == "local"]
+
+    def inherited_accepted(self) -> list[ScanRecord]:
+        """Accepted operations carried over from a predecessor at handover."""
+        return [r for r in self.log if r.accepted and r.origin == "inherited"]
 
     # -- core verification ---------------------------------------------- #
     def _verify_stub(self, presentation: dict, nonce: str) -> tuple[bool, str, Stub | None]:
@@ -195,13 +246,14 @@ class DoorTerminal:
             "day": stub.day.isoformat(),
             "tier": stub.tier,
             "ticket_id": stub.ticket_id,
-            "holder_handle": stub.holder_handle,
             "seat": seat,
             "seq": self._seq,
         }
         receipt["sig"] = self.key.sign(DOMAIN["entry_receipt"], receipt)
+        body = {k: v for k, v in receipt.items() if k != "sig"}
         self.log.append(ScanRecord(self._seq, "entry", stub.ticket_id, stub.index, True,
-                                   "admitted", seat, receipt["sig"]))
+                                   "admitted", seat, receipt["sig"], origin="local",
+                                   receipt_body=body))
         return {"accepted": True, "seat": seat, "receipt": receipt}
 
     def depart(self, presentation: dict, nonce: str) -> dict:
@@ -222,13 +274,14 @@ class DoorTerminal:
             "program_id": self.view.program_id,
             "index": stub.index,
             "ticket_id": stub.ticket_id,
-            "holder_handle": stub.holder_handle,
             "seat": seat,
             "seq": self._seq,
         }
         receipt["sig"] = self.key.sign(DOMAIN["exit_receipt"], receipt)
+        body = {k: v for k, v in receipt.items() if k != "sig"}
         self.log.append(ScanRecord(self._seq, "exit", stub.ticket_id, stub.index, True,
-                                   "departed", seat, receipt["sig"]))
+                                   "departed", seat, receipt["sig"], origin="local",
+                                   receipt_body=body))
         return {"accepted": True, "seat": seat, "receipt": receipt}
 
     # -- reconciliation of the screening --------------------------------- #
@@ -242,9 +295,74 @@ class DoorTerminal:
     def history(self) -> list[dict]:
         return [
             {"seq": r.seq, "kind": r.kind, "ticket_id": r.ticket_id, "index": r.index,
-             "accepted": r.accepted, "reason": r.reason, "seat": r.seat}
+             "accepted": r.accepted, "reason": r.reason, "seat": r.seat,
+             "origin": r.origin}
             for r in self.log
         ]
+
+    def receipts(self) -> list[dict]:
+        """Accepted operation receipts *this* terminal issued (its own evidence).
+
+        These are the minimum, verifiable artefacts a relief terminal produces:
+        one signed receipt per operation it performed, with no holder identity
+        and no other screening's data.
+        """
+        out = []
+        for r in self.log:
+            if not (r.accepted and r.origin == "local"):
+                continue
+            body = dict(r.receipt_body) if r.receipt_body else {
+                "terminal_id": self.terminal_id,
+                "program_id": self.view.program_id,
+                "program_fingerprint": self.view.program_fingerprint,
+                "index": r.index,
+                "day": self.view.day.isoformat(),
+                "tier": self.view.tier,
+                "ticket_id": r.ticket_id,
+                "seat": r.seat,
+                "seq": r.seq,
+            }
+            body["sig"] = r.sig
+            out.append(body)
+        return out
+
+    def handover(self) -> dict:
+        """A signed manifest of the legal operations this terminal is handing on.
+
+        It lists one minimal record per accepted operation (an operation is
+        identified by ``(ticket_id, index, kind, seq)`` so an entry and its later
+        exit are distinct events, while a re-showing of the same stub is not a
+        second event).  Only local operations are included: an inherited record
+        stays attributed to the terminal that created it.  The manifest carries
+        no holder handle and no other screening's data, so the audit service can
+        pick samples from it without learning either.
+        """
+        body = {
+            "terminal_id": self.terminal_id,
+            "program_id": self.view.program_id,
+            "program_fingerprint": self.view.program_fingerprint,
+            "index": self.view.index,
+            "day": self.view.day.isoformat(),
+            "tier": self.view.tier,
+            "inherited_from": list(self.inherited_from),
+            "accepted_count": len(self.local_accepted()),
+            "operations": [
+                {"seq": r.seq, "kind": r.kind, "ticket_id": r.ticket_id,
+                 "index": r.index, "seat": r.seat}
+                for r in self.local_accepted()
+            ],
+        }
+        body["sig"] = self.key.sign(DOMAIN["door_handover"], body)
+        return body
+
+    def verify_handover(self, manifest: dict) -> bool:
+        return crypto.verify(self.public, DOMAIN["door_handover"],
+                             {k: v for k, v in manifest.items() if k != "sig"},
+                             manifest.get("sig"))
+
+    def verify_operation(self, receipt: dict, domain: str = "entry_receipt") -> bool:
+        """Verify one operation receipt against *this terminal's* public key."""
+        return self.receipt_valid(receipt, domain)
 
     def receipt_valid(self, receipt: dict, domain: str) -> bool:
         body = {k: v for k, v in receipt.items() if k != "sig"}
